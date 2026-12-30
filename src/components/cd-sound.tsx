@@ -34,6 +34,15 @@ type AudioGraph = {
   analyser: AnalyserNode;
 };
 
+// Un elemento <audio> solo se puede conectar a Web Audio una vez en su vida:
+// un segundo createMediaElementSource lanza InvalidStateError, y si su
+// contexto se cerró el audio queda mudo para siempre. Con cacheComponents
+// Next guarda la página al navegar (el <audio> sigue vivo aunque los
+// efectos se limpien) y en desarrollo Fast Refresh vuelve a correr los
+// efectos sobre el mismo elemento. Por eso el grafo se guarda por elemento
+// y se reutiliza; al salir de la página solo se suspende.
+const graphs = new WeakMap<HTMLAudioElement, AudioGraph>();
+
 // Sonido del CD del home. Nunca suena sin que se active con el botón. Con
 // el sonido activado: en escritorio suena mientras el mouse está sobre el
 // CD (fade-in y fade-out de 500 ms, retoma donde se quedó); en pantallas
@@ -113,6 +122,12 @@ export function CdSound({ src, children }: CdSoundProps) {
   const connectGraph = useCallback(() => {
     const audio = audioRef.current;
     if (!audio || graphRef.current || !audio.crossOrigin) return;
+    const existing = graphs.get(audio);
+    if (existing) {
+      graphRef.current = existing;
+      existing.context.resume().catch(() => {});
+      return;
+    }
     let context: AudioContext;
     try {
       context = new AudioContext();
@@ -135,6 +150,7 @@ export function CdSound({ src, children }: CdSoundProps) {
     gain.gain.value = audio.volume;
     audio.volume = 1;
     graphRef.current = { context, gain, analyser };
+    graphs.set(audio, graphRef.current);
     if (wantsPlayRef.current) fadeTo(1, FADE_MS / 2);
     else if (!audio.paused) fadeTo(0, FADE_MS / 2, () => audio.pause());
   }, [fadeTo]);
@@ -258,16 +274,16 @@ export function CdSound({ src, children }: CdSoundProps) {
     };
   }, [stop]);
 
-  // Al cambiar de página el componente se desmonta: corta el audio y
-  // libera el contexto de Web Audio.
+  // Al cambiar de página corta el audio y suspende el contexto de Web
+  // Audio (no se cierra: ver `graphs`). Al volver se reutiliza el mismo.
   useEffect(() => {
     const audio = audioRef.current;
+    if (audio) graphRef.current = graphs.get(audio) ?? null;
     return () => {
       cancelAnimationFrame(fadeRef.current);
       clearTimeout(fadeDoneRef.current);
       audio?.pause();
-      graphRef.current?.context.close().catch(() => {});
-      graphRef.current = null;
+      graphRef.current?.context.suspend().catch(() => {});
     };
   }, []);
 
